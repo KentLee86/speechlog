@@ -12,44 +12,50 @@ class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise SpeechlogError(message, 'usage_error')
 
+def integer(value):
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('정수를 입력하세요') from None
+
+def add_window_options(command):
+    command.add_argument('file', help='UTF-8 전사 JSON 파일')
+    command.add_argument('--speaker', help='화자 ID')
+    command.add_argument('--start', help='시작 시각. 초 또는 HH:MM:SS(예: 00:01:30.5)')
+    command.add_argument('--end', help='종료 시각. 초 또는 HH:MM:SS')
+    command.add_argument('--mode', choices=['overlap', 'contained'], default='overlap',
+                         help='겹치는 구간(overlap, 기본값) 또는 완전히 포함된 구간(contained)')
+
 def parser():
     root = Parser(prog='speechlog', description='전사 결과의 화자·시간·문장 조회 및 내보내기')
     root.add_argument('--version', action='version', version=f'speechlog {__version__}')
     commands = root.add_subparsers(dest='command', required=True)
     q = commands.add_parser('query', help='화자·시간·문장 조회')
-    q.add_argument('file')
-    q.add_argument('--speaker')
-    q.add_argument('--start')
-    q.add_argument('--end')
-    q.add_argument('--mode', choices=['overlap', 'contained'], default='overlap')
-    q.add_argument('--text', '--search', dest='text')
-    q.add_argument('--regex', action='store_true')
-    q.add_argument('--context-turns', type=int, default=0)
-    q.add_argument('--limit', type=int)
-    q.add_argument('--offset', type=int, default=0)
+    add_window_options(q)
+    q.add_argument('--text', '--search', dest='text', help='구간에서 찾을 문장')
+    q.add_argument('--regex', action='store_true', help='검색어를 Python 정규식으로 해석')
+    q.add_argument('--context-turns', type=integer, default=0, help='앞뒤 문맥 구간 수(0 이상)')
+    q.add_argument('--limit', type=integer, help='직접 일치 항목의 최대 개수(1 이상)')
+    q.add_argument('--offset', type=integer, default=0, help='건너뛸 직접 일치 항목 수(0 이상)')
     q.add_argument('--json', action='store_true')
     for name in ('inspect', 'speakers'):
         p = commands.add_parser(name)
         p.add_argument('file')
         p.add_argument('--json', action='store_true', help='JSON 출력(기본값)')
-    e = commands.add_parser('export')
-    e.add_argument('file')
+    e = commands.add_parser('export', help='전체 전사를 TXT/SRT/JSON/JSONL로 내보내기')
+    e.add_argument('file', help='UTF-8 전사 JSON 파일')
     e.add_argument('--format', choices=['txt', 'srt', 'json', 'jsonl'], required=True)
-    e.add_argument('--out')
+    e.add_argument('--out', help='출력 경로(생략하면 표준 출력, 기존 파일은 덮어씀)')
     st = commands.add_parser('stats', help='화자·문자·단어·시간 통계')
     w = commands.add_parser('words', help='단어·phrase·정규식 빈도')
     for p in (st, w):
-        p.add_argument('file')
-        p.add_argument('--speaker')
-        p.add_argument('--start')
-        p.add_argument('--end')
-        p.add_argument('--mode', choices=['overlap', 'contained'], default='overlap')
+        add_window_options(p)
         p.add_argument('--json', action='store_true', help='JSON 출력(기본값)')
     st.add_argument('--text', '--search', dest='text')
     st.add_argument('--regex', action='store_true')
     w.add_argument('--text', help='집계할 토큰·phrase·정규식')
     w.add_argument('--search', '--filter-text', dest='search', help='집계 전 구간 문장 필터')
-    w.add_argument('--top', type=int)
+    w.add_argument('--top', type=integer, help='빈도순 상위 항목 수(1 이상)')
     w.add_argument('--case-sensitive', action='store_true')
     counting = w.add_mutually_exclusive_group()
     counting.add_argument('--count-mode', choices=['token', 'literal', 'regex'], default='token')

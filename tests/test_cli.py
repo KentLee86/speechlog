@@ -134,3 +134,62 @@ def test_jsonl_reuses_encoder_and_preserves_line_format(monkeypatch):
     assert render(t, 'jsonl') == expected
     assert len(calls) <= 1
     assert render(Transcript.from_dict({'segments': []}), 'jsonl') == ''
+
+
+def test_cli_reports_input_problem_without_replacing_output(tmp_path):
+    path = tmp_path / 'bad.json'
+    out = tmp_path / 'existing.txt'
+    out.write_text('기존 파일', encoding='utf-8')
+    for data, code, hint in [
+        (b'{"segments":[\n]} trailing', 'read_error', '2행'),
+        (b'\xff', 'read_error', 'UTF-8'),
+        ({'words': [{'start': 0, 'end': 1}, {'start': 2, 'text': '노출 금지'}]}, 'invalid_input', 'words[1].end'),
+        ({'segments': [{'start': 0, 'end': 1, 'text': '\ud800'}]}, 'invalid_input', 'segments[0].text'),
+        ({'segments': [{'start': 0, 'end': 1e308}]}, 'invalid_input', '시간'),
+    ]:
+        path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        r = call('export', path, '--format', 'txt', '--out', out)
+        assert r.returncode == 3 and not r.stdout
+        error = json.loads(r.stderr)['error']
+        assert error['code'] == code and hint in error['message']
+        assert '노출 금지' not in r.stderr and 'Traceback' not in r.stderr
+        assert out.read_text(encoding='utf-8') == '기존 파일'
+
+
+def test_cli_bad_options_and_regex_keep_exit_codes(tmp_path):
+    _, path = sample(tmp_path)
+    for command, options, rc, code, hint in [
+        ('query', ['--limit', 'abc'], 2, 'usage_error', '정수'),
+        ('query', ['--end', '00:79:00'], 3, 'invalid_input', '--end'),
+        ('stats', ['--start', 'x'], 3, 'invalid_input', '--start'),
+        ('query', ['--text', 'x{9999999999999999}', '--regex'], 3, 'invalid_regex', '정규식'),
+        ('words', ['--text', 'x{9999999999999999}', '--regex'], 3, 'invalid_regex', '정규식'),
+        ('export', ['--format', 'srt', '--out', tmp_path / 'absent' / 'out'], 4, 'io_error', 'out'),
+    ]:
+        r = call(command, path, *options)
+        assert r.returncode == rc and not r.stdout
+        error = json.loads(r.stderr)['error']
+        assert error['code'] == code and hint in error['message']
+        assert 'Traceback' not in r.stderr
+
+
+def test_cli_accepts_escaped_emoji_and_rejects_unpaired_surrogate(tmp_path):
+    path = tmp_path / 'escaped.json'
+    out = tmp_path / 'out.jsonl'
+    for value in ['🎵', '\ud800']:
+        path.write_text(json.dumps({'turns': [{'start': 0, 'end': 1, 'text': value}]}))
+        r = call('export', path, '--format', 'jsonl', '--out', out)
+        if value == '🎵':
+            assert r.returncode == 0 and not r.stdout and not r.stderr
+        else:
+            assert r.returncode == 3 and 'turns[0].text' in r.stderr
+        assert json.loads(out.read_text(encoding='utf-8'))['text'] == '🎵'
+
+
+def test_window_help_explains_time_and_pagination():
+    for command in ('query', 'stats', 'words'):
+        result = call(command, '--help')
+        assert result.returncode == 0 and 'HH:MM:SS' in result.stdout
+        if command == 'query':
+            assert '직접 일치' in result.stdout
+    assert '덮어씀' in call('export', '--help').stdout

@@ -7,6 +7,7 @@ from operator import attrgetter
 from pathlib import Path
 import json
 import math
+import os
 import re
 from typing import Any
 
@@ -15,7 +16,7 @@ class SpeechlogError(ValueError):
         super().__init__(message)
         self.code = code
 
-def seconds(value: str | float | None) -> float | None:
+def seconds(value: str | float | None, *, field: str = "시간") -> float | None:
     if value is None:
         return None
     try:
@@ -30,11 +31,51 @@ def seconds(value: str | float | None) -> float | None:
         result = components[0] if len(parts) == 1 else components[0]*3600+components[1]*60+components[2]
         if not math.isfinite(result) or result < 0:
             raise ValueError()
-        if len(parts) == 3 and (float(parts[1]) >= 60 or float(parts[2]) >= 60):
+        if len(parts) == 3 and (components[1] >= 60 or components[2] >= 60):
             raise ValueError()
         return result
     except (ValueError, TypeError):
-        raise SpeechlogError("시간은 음이 아닌 초 또는 HH:MM:SS여야 합니다") from None
+        raise SpeechlogError(
+            f"{field} 값은 0 이상인 초 또는 HH:MM:SS로 입력하세요(예: 90.5 또는 00:01:30.5). "
+            "시와 분은 정수이고 분과 초는 60 미만이어야 합니다"
+        ) from None
+
+def compile_regex(text: str, flags: int = 0) -> re.Pattern:
+    try:
+        return re.compile(text, flags)
+    except re.error as error:
+        where = f" (위치 {error.pos}, 0부터 시작)" if error.pos is not None else ""
+        raise SpeechlogError(f"정규식 문법을 확인하세요{where}. {error.msg}", "invalid_regex") from error
+    except (OverflowError, RecursionError, ValueError) as error:
+        raise SpeechlogError("정규식의 반복 횟수나 괄호 중첩을 줄이세요", "invalid_regex") from error
+
+def _valid_text(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    # JSON의 짝이 없는 서로게이트 이스케이프는 파싱 후에도 UTF-8로 출력할 수 없다.
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+def _valid_id(value) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)) or _valid_text(value)
+
+def _time_field(record, key, array=None, index=None) -> float:
+    value = record.get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(number) and number >= 0:
+                return number
+    path = f"{array}[{index}].{key}" if array else key
+    if key not in record:
+        raise ValueError(f"필수 항목 {path}에 초 단위 시간을 입력하세요")
+    raise ValueError(f"{path} 값은 0 이상의 유한한 숫자(초)여야 합니다")
 
 @dataclass(frozen=True)
 class Speaker:
@@ -94,9 +135,19 @@ class Transcript:
     @classmethod
     def load(cls, path: str | Path) -> Transcript:
         try:
-            return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise SpeechlogError(str(error), "read_error") from error
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except UnicodeError as error:
+            raise SpeechlogError("입력 파일을 UTF-8로 저장하세요", "read_error") from error
+        except json.JSONDecodeError as error:
+            raise SpeechlogError(
+                f"JSON {error.lineno}행 {error.colno}열을 확인하세요. JSON 객체 하나가 필요합니다. {error.msg}",
+                "read_error",
+            ) from error
+        except (ValueError, RecursionError) as error:
+            raise SpeechlogError("JSON 숫자의 자릿수와 배열·객체의 중첩 깊이를 확인하세요", "read_error") from error
+        except OSError as error:
+            raise SpeechlogError(f"입력 파일을 읽을 수 없습니다. {error}", "read_error") from error
+        return cls.from_dict(data)
 
     @classmethod
     def from_dict(cls, data: dict) -> Transcript:
@@ -105,72 +156,90 @@ class Transcript:
                 raise ValueError("JSON 객체가 필요합니다")
             if type(data.get("schema_version", 1)) is not int or data.get("schema_version", 1) != 1:
                 raise ValueError("지원하지 않는 schema_version")
-            rows = data.get("segments", data.get("turns", data.get("words")))
-            if not isinstance(rows, list):
+            array = next((key for key in ("segments", "turns", "words") if key in data), None)
+            if array is None:
                 raise ValueError("segments/turns/words 배열이 필요합니다")
+            rows = data[array]
+            if not isinstance(rows, list):
+                raise ValueError(f"{array} 값은 배열이어야 합니다")
+            duration = _time_field(data, "duration") if "duration" in data else None
             segments = []
             ids = set()
             for i, row in enumerate(rows):
                 if not isinstance(row, dict):
-                    raise ValueError("각 segment/turn/word는 JSON 객체여야 합니다")
+                    raise ValueError(f"{array}[{i}] 항목은 JSON 객체여야 합니다")
                 ident = row.get("id", i + 1)
-                if isinstance(ident, bool) or not isinstance(ident, (str, int)) or ident in ids:
-                    raise ValueError("segment id는 고유한 문자열 또는 정수여야 합니다")
+                if not _valid_id(ident):
+                    raise ValueError(f"{array}[{i}].id 값은 UTF-8 문자열 또는 정수여야 합니다")
+                if ident in ids:
+                    raise ValueError(f"{array}[{i}].id 값이 중복됩니다. 파일 안에서 고유한 ID를 지정하세요")
                 ids.add(ident)
-                if any(isinstance(row[key], bool) or not isinstance(row[key], (int, float)) for key in ("start", "end")):
-                    raise ValueError("segment 시간은 숫자여야 합니다")
-                start, end = float(row["start"]), float(row["end"])
-                if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start <= end:
-                    raise ValueError("잘못된 segment 시간")
+                start = _time_field(row, "start", array, i)
+                end = _time_field(row, "end", array, i)
+                if end < start:
+                    raise ValueError(f"{array}[{i}].end 값은 start 이상이어야 합니다")
+                if duration is not None and end > duration:
+                    raise ValueError(f"{array}[{i}].end 값은 duration 이하여야 합니다")
                 speaker = row.get("speaker")
-                if speaker is not None and (isinstance(speaker, bool) or not isinstance(speaker, (str, int))):
-                    raise ValueError("잘못된 speaker id")
+                if speaker is not None and not _valid_id(speaker):
+                    raise ValueError(f"{array}[{i}].speaker 값은 UTF-8 문자열, 정수 또는 null이어야 합니다")
                 text = row.get("text", row.get("word", ""))
-                if not isinstance(text, str):
-                    raise ValueError("text는 문자열이어야 합니다")
+                if not _valid_text(text):
+                    key = "text" if "text" in row else "word"
+                    raise ValueError(f"{array}[{i}].{key} 값은 UTF-8 문자열이어야 합니다")
                 overlap = row.get("overlap", row.get("has_overlap", bool(row.get("overlap_speakers"))))
                 uncertain = row.get("uncertain", speaker is None)
-                if not isinstance(overlap, bool) or not isinstance(uncertain, bool):
-                    raise ValueError("overlap/uncertain은 boolean이어야 합니다")
+                if not isinstance(overlap, bool):
+                    key = "overlap" if "overlap" in row else "has_overlap"
+                    raise ValueError(f"{array}[{i}].{key} 값은 boolean(true 또는 false)이어야 합니다")
+                if not isinstance(uncertain, bool):
+                    raise ValueError(f"{array}[{i}].uncertain 값은 boolean(true 또는 false)이어야 합니다")
                 segments.append(Segment(ident, start, end, speaker, text, overlap, uncertain))
-            raw_duration = data.get("duration", max((s.end for s in segments), default=0))
-            if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
-                raise ValueError("duration은 숫자여야 합니다")
-            duration = float(raw_duration)
-            if not math.isfinite(duration) or duration < 0 or any(s.end > duration for s in segments):
-                raise ValueError("duration 범위 밖 segment")
+            if duration is None:
+                duration = max((s.end for s in segments), default=0.0)
             supplied = data.get("speakers", [])
             if not isinstance(supplied, list):
                 raise ValueError("speakers는 배열이어야 합니다")
             speakers = []
-            for supplied_speaker in supplied:
+            known = set()
+            for i, supplied_speaker in enumerate(supplied):
                 if not isinstance(supplied_speaker, dict):
-                    raise ValueError("각 speaker는 JSON 객체여야 합니다")
+                    raise ValueError(f"speakers[{i}] 항목은 JSON 객체여야 합니다")
+                if "id" not in supplied_speaker:
+                    raise ValueError(f"필수 항목 speakers[{i}].id에 화자 ID를 입력하세요")
                 ident = supplied_speaker["id"]
-                if isinstance(ident, bool) or not isinstance(ident, (str, int)):
-                    raise ValueError("speaker id는 문자열 또는 정수여야 합니다")
+                if not _valid_id(ident):
+                    raise ValueError(f"speakers[{i}].id 값은 UTF-8 문자열 또는 정수여야 합니다")
+                if ident in known:
+                    raise ValueError(f"speakers[{i}].id 값이 중복됩니다. 화자마다 고유한 ID를 지정하세요")
+                known.add(ident)
                 label = supplied_speaker.get("label", f"화자 {ident}")
-                if not isinstance(label, str):
-                    raise ValueError("speaker label은 문자열이어야 합니다")
+                if not _valid_text(label):
+                    raise ValueError(f"speakers[{i}].label 값은 UTF-8 문자열이어야 합니다")
                 speakers.append(Speaker(ident, label))
-            known = {s.id for s in speakers}
-            if len(known) != len(speakers):
-                raise ValueError("중복 speaker id")
             for s in segments:
                 if s.speaker is not None and s.speaker not in known:
                     speakers.append(Speaker(s.speaker, f"화자 {s.speaker}")); known.add(s.speaker)
             source_id = data.get("source_id", "legacy")
-            if not isinstance(source_id, str):
-                raise ValueError("source_id는 문자열이어야 합니다")
+            if not _valid_text(source_id):
+                raise ValueError("source_id는 UTF-8 문자열이어야 합니다")
             metadata = data.get("metadata", {})
             if not isinstance(metadata, dict) or any(not isinstance(key, str) for key in metadata):
                 raise ValueError("metadata는 문자열 키를 가진 JSON 객체여야 합니다")
-            json.dumps(metadata, allow_nan=False)
+            try:
+                json.dumps(metadata, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, RecursionError) as error:
+                raise ValueError("metadata에는 UTF-8 JSON으로 저장할 수 있는 값만 사용하세요") from error
             declared = data.get("declared_speaker_ids", [s["id"] for s in supplied])
-            if not isinstance(declared, list) or any(isinstance(i, bool) or not isinstance(i, (str, int)) or i not in known for i in declared):
+            if not isinstance(declared, list):
                 raise ValueError("declared_speaker_ids는 알려진 화자 ID 배열이어야 합니다")
-            if len(set(declared)) != len(declared):
-                raise ValueError("중복 declared_speaker_ids")
+            seen = set()
+            for i, ident in enumerate(declared):
+                if not _valid_id(ident) or ident not in known:
+                    raise ValueError(f"declared_speaker_ids[{i}] 값은 알려진 화자 ID여야 합니다")
+                if ident in seen:
+                    raise ValueError(f"declared_speaker_ids[{i}] 값이 중복됩니다. 화자마다 한 번만 지정하세요")
+                seen.add(ident)
             return cls(source_id, duration, tuple(speakers), tuple(segments), metadata, declared_speaker_ids=tuple(declared))
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise SpeechlogError(str(error)) from error
@@ -186,7 +255,13 @@ class Transcript:
         return json.dumps(self.to_dict(), ensure_ascii=False, **kwargs)
 
     def save(self, path: str | Path):
-        Path(path).write_text(self.to_json(indent=2) + "\n", encoding="utf-8")
+        # 생성 후 metadata가 바뀌어도 인코딩 오류로 기존 파일이 비워지지 않게 한다.
+        text = self.to_json(indent=2) + "\n"
+        try:
+            content = text.replace("\n", os.linesep).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise SpeechlogError("전사와 metadata에 UTF-8로 저장할 수 없는 문자가 있습니다") from error
+        Path(path).write_bytes(content)
 
     @cached_property
     def _ordered_times(self) -> bool:
@@ -237,16 +312,18 @@ class Transcript:
             raise SpeechlogError("regex는 boolean이어야 합니다")
         if any(value is not None and not isinstance(value, str) for value in (text, search)):
             raise SpeechlogError("text/search는 문자열이어야 합니다")
-        start, end = seconds(start), seconds(end)
-        if mode not in ("overlap", "contained") or (start is not None and end is not None and start > end):
-            raise SpeechlogError("잘못된 시간 범위 또는 조회 mode")
-        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (offset, context_turns)) or (limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0)):
-            raise SpeechlogError("offset/context_turns는 0 이상, limit는 1 이상 정수여야 합니다")
+        start, end = seconds(start, field="--start"), seconds(end, field="--end")
+        if mode not in ("overlap", "contained"):
+            raise SpeechlogError("--mode 값은 overlap 또는 contained여야 합니다")
+        if start is not None and end is not None and start > end:
+            raise SpeechlogError("--start 값은 --end 이하여야 합니다")
+        for option, value in (("--offset", offset), ("--context-turns", context_turns)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise SpeechlogError(f"{option} 값은 0 이상의 정수여야 합니다")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise SpeechlogError("--limit 값은 1 이상의 정수여야 합니다")
         needle = text if text is not None else search
-        try:
-            pattern = re.compile(needle) if regex and needle is not None else None
-        except re.error as error:
-            raise SpeechlogError(str(error), "invalid_regex") from error
+        pattern = compile_regex(needle) if regex and needle is not None else None
         window = self._time_range(start, end, mode)
         page_end = None if limit is None else offset + limit
         if window is not None and speaker is None and needle is None:

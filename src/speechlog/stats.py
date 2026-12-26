@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
 import re
-from .core import SpeechlogError, seconds
+from .core import SpeechlogError, compile_regex, seconds
 
 @dataclass(frozen=True)
 class StatsResult:
@@ -102,10 +102,7 @@ def words(transcript, *, text=None, top=None, case_sensitive=False, count_mode='
         key = normalize(text)
         tokens = Counter({text: sum(normalize(s.text).count(key) for s in rows)})
     else:
-        try:
-            pattern = re.compile(text, 0 if case_sensitive else re.IGNORECASE)
-        except re.error as error:
-            raise SpeechlogError(str(error), 'invalid_regex') from error
+        pattern = compile_regex(text, 0 if case_sensitive else re.IGNORECASE)
         tokens = Counter({text: sum(1 for s in rows for m in pattern.finditer(s.text) if m.start() != m.end())})
     ranked = sorted(tokens.items(), key=lambda item: (-item[1], item[0]))
     total_entries = len(ranked)

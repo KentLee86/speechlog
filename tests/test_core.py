@@ -192,3 +192,84 @@ def test_context_ranges_pagination_and_scalar_export_independence():
     canonical['segments'][0]['text'] = '변경'
     assert t.segments[0].text == 'Straße'
     assert list(t.to_dict()['segments'][0]) == ['id', 'start', 'end', 'speaker', 'text', 'overlap', 'uncertain']
+
+
+@pytest.mark.parametrize('data,field,rule', [
+    ({'words': [{'start': 0, 'end': 1}, {'start': 1}]}, 'words[1].end', '필수'),
+    ({'turns': [None]}, 'turns[0]', '객체'),
+    ({'segments': [{'start': True, 'end': 1}]}, 'segments[0].start', '숫자'),
+    ({'segments': [{'start': 1, 'end': 10**400}]}, 'segments[0].end', '유한'),
+    ({'segments': [{'start': 2, 'end': 1}]}, 'segments[0].end', 'start'),
+    ({'segments': [{'start': 0, 'end': 2}], 'duration': 1}, 'segments[0].end', 'duration'),
+    ({'words': [{'start': 0, 'end': 1, 'word': []}]}, 'words[0].word', '문자열'),
+    ({'turns': [{'start': 0, 'end': 1, 'has_overlap': 1}]}, 'turns[0].has_overlap', 'boolean'),
+    ({'segments': [{'start': 0, 'end': 1, 'uncertain': 'yes'}]}, 'segments[0].uncertain', 'boolean'),
+    ({'segments': [{'start': 0, 'end': 1, 'speaker': True}]}, 'segments[0].speaker', '정수'),
+    ({'segments': [{'start': 0, 'end': 1}, {'id': 1, 'start': 1, 'end': 2}]}, 'segments[1].id', '중복'),
+    ({'segments': [], 'speakers': [{}]}, 'speakers[0].id', '필수'),
+    ({'segments': [], 'speakers': [{'id': 0, 'label': []}]}, 'speakers[0].label', '문자열'),
+    ({'segments': [], 'speakers': [{'id': 1}, {'id': 1}]}, 'speakers[1].id', '중복'),
+    ({'segments': [], 'declared_speaker_ids': [1]}, 'declared_speaker_ids[0]', '화자'),
+    ({'segments': [], 'speakers': [{'id': 1}], 'declared_speaker_ids': [1, 1]}, 'declared_speaker_ids[1]', '중복'),
+    ({'segments': [], 'metadata': {'text': float('nan')}}, 'metadata', 'JSON'),
+    ({'segments': [{'start': 0, 'end': 1, 'text': '\ud800'}]}, 'segments[0].text', 'UTF-8'),
+    ({'segments': [], 'speakers': [{'id': '\udfff'}]}, 'speakers[0].id', 'UTF-8'),
+    ({'segments': [], 'metadata': {'nested': ['\ud800']}}, 'metadata', 'UTF-8'),
+])
+def test_record_error_identifies_field_and_rule(data, field, rule):
+    with pytest.raises(SpeechlogError) as error:
+        Transcript.from_dict(data)
+    assert error.value.code == 'invalid_input'
+    assert field in str(error.value) and rule in str(error.value)
+
+
+@pytest.mark.parametrize('kwargs,option,hint', [
+    ({'start': '1:30'}, '--start', '00:01:30'),
+    ({'end': '00:60:00'}, '--end', '60'),
+    ({'start': 91, 'end': 90}, '--start', '--end'),
+    ({'limit': 0}, '--limit', '1'),
+    ({'offset': -1}, '--offset', '0'),
+    ({'context_turns': False}, '--context-turns', '0'),
+    ({'mode': 'other'}, '--mode', 'contained'),
+])
+def test_query_error_names_option_and_range(transcript, kwargs, option, hint):
+    with pytest.raises(SpeechlogError) as error:
+        transcript.query(**kwargs)
+    assert error.value.code == 'invalid_input'
+    assert option in str(error.value) and hint in str(error.value)
+
+
+@pytest.mark.parametrize('pattern', ['[', 'a{9999999999999999}', '(' * 2000])
+def test_invalid_regex_is_structured_for_all_searches(transcript, pattern):
+    for operation in (transcript.query, transcript.stats):
+        with pytest.raises(SpeechlogError) as error:
+            operation(text=pattern, regex=True)
+        assert error.value.code == 'invalid_regex' and '정규식' in str(error.value)
+    with pytest.raises(SpeechlogError) as error:
+        transcript.words(text=pattern, count_mode='regex')
+    assert error.value.code == 'invalid_regex' and '정규식' in str(error.value)
+
+
+@pytest.mark.parametrize('failure', [ValueError, RecursionError])
+def test_load_normalizes_json_decoder_limits(tmp_path, monkeypatch, failure):
+    path = tmp_path / 'input.json'
+    path.write_text('{"segments": []}')
+
+    def reject_input(raw):
+        raise failure('decoder limit')
+
+    monkeypatch.setattr(json, 'loads', reject_input)
+    with pytest.raises(SpeechlogError) as caught:
+        Transcript.load(path)
+    assert caught.value.code == 'read_error'
+    assert 'JSON' in str(caught.value)
+
+
+def test_save_checks_utf8_before_opening_existing_file(tmp_path, transcript):
+    path = tmp_path / 'saved.json'
+    transcript.save(path)
+    original = path.read_bytes()
+    transcript.metadata['bad'] = '\ud800'
+    with pytest.raises(SpeechlogError, match='UTF-8'):
+        transcript.save(path)
+    assert path.read_bytes() == original

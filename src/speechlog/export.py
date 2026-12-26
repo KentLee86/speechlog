@@ -3,7 +3,10 @@ import json
 from .core import Transcript, SpeechlogError
 
 def timestamp(seconds: float, separator='.') -> str:
-    milliseconds = round(seconds * 1000)
+    try:
+        milliseconds = round(seconds * 1000)
+    except (ValueError, OverflowError) as error:
+        raise SpeechlogError('TXT/SRT에 표시할 수 있는 시간 범위를 초과했습니다. start와 end를 확인하세요') from error
     hours, remainder = divmod(milliseconds, 3600000)
     minutes, remainder = divmod(remainder, 60000)
     secs, fraction = divmod(remainder, 1000)
