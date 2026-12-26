@@ -1,5 +1,6 @@
 """Command line interface. Results on stdout, diagnostics on stderr."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import sys
@@ -66,8 +67,9 @@ def main(argv=None):
             result = transcript.query(speaker=args.speaker, start=args.start, end=args.end, text=args.text, regex=args.regex, mode=args.mode, context_turns=args.context_turns, limit=args.limit, offset=args.offset)
             if args.json: print(result.to_json(indent=2))
             else:
-                for s in result.to_dict()['segments']:
-                    print(f"{s['start']:.3f}-{s['end']:.3f} [{s['speaker']}] {'*' if s['matched'] else '~'} {s['text']}")
+                matched = set(result.matched_ids)
+                for s in result.segments:
+                    print(f"{s.start:.3f}-{s.end:.3f} [{s.speaker}] {'*' if s.id in matched else '~'} {s.text}")
                 print(f'일치 {result.total}개; 다음 offset={result.next_offset}', file=sys.stderr)
         elif args.command == 'stats':
             emit(transcript.stats(speaker=args.speaker, start=args.start, end=args.end, text=args.text, regex=args.regex, mode=args.mode).to_dict())
@@ -76,7 +78,8 @@ def main(argv=None):
         elif args.command == 'inspect':
             emit({'schema_version': transcript.schema_version, 'source_id': transcript.source_id, 'duration': transcript.duration, 'segments': len(transcript.segments), 'speakers': len(transcript.speakers), 'overlap_segments': sum(s.overlap for s in transcript.segments), 'uncertain_segments': sum(s.uncertain for s in transcript.segments), 'metadata': transcript.metadata})
         elif args.command == 'speakers':
-            emit({'speakers': [{**s.__dict__, 'segments': sum(x.speaker == s.id for x in transcript.segments)} for s in transcript.speakers]})
+            counts = Counter(s.speaker for s in transcript.segments)
+            emit({'speakers': [{**s.__dict__, 'segments': counts[s.id]} for s in transcript.speakers]})
         elif args.command == 'export':
             content = render(transcript, args.format)
             if args.out: Path(args.out).write_text(content, encoding='utf-8')

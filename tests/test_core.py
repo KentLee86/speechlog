@@ -108,3 +108,87 @@ def test_valid_typed_speakers_metadata_roundtrip():
     imported = Transcript.from_dict(data)
     assert imported.speakers[0].label == '가상 화자'
     assert json.loads(imported.to_json())['metadata'] == data['metadata']
+
+
+def test_query_serialization_uses_linear_id_lookups():
+    class MeasuredId(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            type(self).comparisons += 1
+            return super().__eq__(other)
+
+    n = 128
+    t = Transcript.from_dict({'segments': [
+        {'id': MeasuredId(str(i)), 'start': i, 'end': i + 1} for i in range(n)
+    ]})
+    result = t.query(offset=1, limit=n - 2, context_turns=2)
+    MeasuredId.comparisons = 0
+    rows = result.to_dict()['segments']
+    assert MeasuredId.comparisons <= 2 * n
+    assert [row['id'] for row in rows if row['context']] == ['0', str(n - 1)]
+    assert all(row['matched'] != row['context'] for row in rows)
+
+
+def test_repeated_narrow_query_skips_unrelated_ordered_segments():
+    from dataclasses import replace
+
+    class MeasuredSegments(tuple):
+        reads = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.reads += 1
+                yield item
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+
+    original = Transcript.from_dict({'segments': [
+        {'start': i, 'end': i + 2, 'speaker': i % 2} for i in range(1024)
+    ]})
+    rows = MeasuredSegments(original.segments)
+    t = replace(original, segments=rows)
+    assert t.query(start=100, end=101).matched_ids == (100, 101)
+    rows.reads = 0
+    assert t.query(start=900, end=901, speaker='1').matched_ids == (900,)
+    assert rows.reads < len(rows) // 8
+
+
+@pytest.mark.parametrize('spans,overlap,contained', [
+    ([(1, 3), (2, 3), (3, 3), (3, 4), (4, 6)], (4,), (3, 4)),
+    ([(0, 8), (2, 3), (3, 3), (3, 4), (4, 6)], (1, 4), (3, 4)),
+    ([(4, 6), (3, 4), (0, 8), (3, 3), (2, 3)], (2, 3), (2, 4)),
+])
+def test_time_order_and_equal_boundaries(spans, overlap, contained):
+    t = Transcript.from_dict({'segments': [{'start': a, 'end': b} for a, b in spans]})
+    assert t.query(start=3, end=4).matched_ids == overlap
+    assert t.query(start=3, end=4, mode='contained').matched_ids == contained
+    assert t.query(start=3, end=3, mode='contained').matched_ids == (
+        next(i for i, span in enumerate(spans, 1) if span == (3, 3)),
+    )
+    assert t.query(start=20, end=21).matched_ids == ()
+
+
+def test_context_ranges_pagination_and_scalar_export_independence():
+    t = Transcript.from_dict({'segments': [
+        {'id': ident, 'start': i, 'end': i + 1, 'text': 'Straße' if i in (0, 1, 3, 7, 8) else '가상'}
+        for i, ident in enumerate([1, '1', 3, 'four', 5, 6, 7, 8, 9])
+    ]})
+    result = t.query(search='STRASSE', context_turns=1, offset=1, limit=3)
+    assert (result.total, result.next_offset) == (5, 4)
+    assert result.matched_ids == ('1', 'four', 8)
+    expected = [1, '1', 3, 'four', 5, 7, 8, 9]
+    data = result.to_dict()
+    assert [row['id'] for row in data['segments']] == expected
+    assert [row['id'] for row in data['segments'] if row['matched']] == list(result.matched_ids)
+    assert t.query(text='Straße', offset=5, context_turns=1).segments == ()
+    assert t.query(context_turns=10**30, limit=1).segments == t.segments
+    assert t.query(offset=10**30).next_offset is None
+    data['segments'][0]['text'] = '변경'
+    canonical = t.to_dict()
+    canonical['segments'][0]['text'] = '변경'
+    assert t.segments[0].text == 'Straße'
+    assert list(t.to_dict()['segments'][0]) == ['id', 'start', 'end', 'speaker', 'text', 'overlap', 'uncertain']

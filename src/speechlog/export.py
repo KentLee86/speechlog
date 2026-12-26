@@ -13,7 +13,8 @@ def render(transcript: Transcript, format: str) -> str:
     if format == 'json':
         return transcript.to_json(indent=2) + '\n'
     if format == 'jsonl':
-        return ''.join(json.dumps(s.__dict__, ensure_ascii=False) + '\n' for s in transcript.segments)
+        encode = json.JSONEncoder(ensure_ascii=False).encode
+        return ''.join(encode(s.__dict__) + '\n' for s in transcript.segments)
     labels = {s.id: s.label for s in transcript.speakers}
     entries = []
     for i, s in enumerate(transcript.segments, 1):

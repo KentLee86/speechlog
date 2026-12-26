@@ -95,3 +95,42 @@ def test_stats_words_cli_sdk_parity(tmp_path):
     result=call('words',path,'--top','0')
     assert result.returncode==3 and json.loads(result.stderr)['error']['code']=='invalid_input'
     assert call('stats',path,'--start','01:-1:00').returncode==3
+
+
+def test_speaker_counts_preserve_types_unknown_and_unused(tmp_path):
+    t = Transcript.from_dict({'speakers': [{'id': '1'}, {'id': 1}, {'id': 0}], 'segments': [
+        {'start': i, 'end': i + 1, 'speaker': speaker}
+        for i, speaker in enumerate([1, None, '1', 1, 'extra'])
+    ]})
+    path = tmp_path / 'mixed.json'
+    t.save(path)
+    speakers = json.loads(call('speakers', path).stdout)['speakers']
+    assert [(s['id'], s['segments']) for s in speakers] == [('1', 1), (1, 2), (0, 0), ('extra', 1)]
+    assert t.query(speaker='1').matched_ids == (1, 3, 4)
+    stats = t.stats().to_dict()
+    assert [(s['id'], s['turns']) for s in stats['speakers']] == [(1, 2), ('1', 1), ('extra', 1)]
+    assert stats['unknown_speaker']['turns'] == 1
+    plain = call('query', path, '--speaker', '1', '--limit', 1, '--context-turns', 2)
+    assert plain.returncode == 0
+    assert plain.stdout == '0.000-1.000 [1] * \n1.000-2.000 [None] ~ \n2.000-3.000 [1] ~ \n'
+    assert plain.stderr == '일치 3개; 다음 offset=1\n'
+
+
+def test_jsonl_reuses_encoder_and_preserves_line_format(monkeypatch):
+    from dataclasses import asdict
+
+    t = Transcript.from_dict({'words': [
+        {'start': i, 'end': i + 0.25, 'word': '가상 "단어"\n🎵'} for i in range(10)
+    ]})
+    expected = ''.join(json.dumps(asdict(s), ensure_ascii=False) + '\n' for s in t.segments)
+    encoder = json.JSONEncoder
+    calls = []
+
+    def measured_encoder(*args, **kwargs):
+        calls.append(1)
+        return encoder(*args, **kwargs)
+
+    monkeypatch.setattr(json, 'JSONEncoder', measured_encoder)
+    assert render(t, 'jsonl') == expected
+    assert len(calls) <= 1
+    assert render(Transcript.from_dict({'segments': []}), 'jsonl') == ''

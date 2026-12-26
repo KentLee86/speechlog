@@ -1,5 +1,5 @@
 """Deterministic Unicode text counts and clipped interval statistics."""
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
 import re
@@ -47,7 +47,6 @@ def counts(rows):
 def stats(transcript, **filters):
     rows, left, right = selected(transcript, **filters)
     coarse = transcript.metadata.get('time_granularity') == 'recording'
-    intervals = [(max(s.start, left), min(s.end, right)) for s in rows]
     def summarize(group):
         spans = [(max(s.start, left), min(s.end, right)) for s in group]
         summed = sum(max(0, b-a) for a,b in spans)
@@ -58,19 +57,25 @@ def stats(transcript, **filters):
                 'duration_union_minutes': None if coarse else union/60,
                 'estimated_interval_sum_seconds': summed if coarse else None,
                 'estimated_interval_union_seconds': union if coarse else None}
-    ids = list(dict.fromkeys(s.speaker for s in rows if s.speaker is not None))
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row.speaker].append(row)
+    unknown = groups.pop(None, [])
+    ids = list(groups)
     declared = transcript.declared_speaker_ids if transcript.declared_speaker_ids is not None else tuple(s.id for s in transcript.speakers)
     labels = {s.id: s.label for s in transcript.speakers}
-    by_speaker = [{'id': ident, 'label': labels.get(ident, f'화자 {ident}'), **summarize([s for s in rows if s.speaker == ident])} for ident in ids]
-    coverage = union_seconds(intervals)
+    by_speaker = [{'id': ident, 'label': labels.get(ident, f'화자 {ident}'), **summarize(group)}
+                  for ident, group in groups.items()]
+    total = summarize(rows)
+    coverage = total['estimated_interval_union_seconds' if coarse else 'duration_union_seconds']
     window = max(0.0, right-left)
     return StatsResult({'source_id': transcript.source_id, 'recording_duration_seconds': transcript.duration,
         'window': {'start': left, 'end': right, 'duration_seconds': window},
         'timing': {'available': not coarse, 'estimated': coarse, 'time_granularity': transcript.metadata.get('time_granularity', 'segment'), 'text_clipped': False},
         'declared_speaker_count': len(declared), 'declared_speaker_ids': list(declared),
         'observed_speaker_count': len(ids), 'observed_speaker_ids': ids,
-        'unknown_speaker': summarize([s for s in rows if s.speaker is None]),
-        'total': summarize(rows), 'speakers': by_speaker,
+        'unknown_speaker': summarize(unknown),
+        'total': total, 'speakers': by_speaker,
         'speech_coverage_seconds': None if coarse else coverage,
         'speech_coverage_ratio': None if coarse else (coverage/window if window else 0.0),
         'estimated_interval_coverage_seconds': coverage if coarse else None})

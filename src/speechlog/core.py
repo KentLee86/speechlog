@@ -1,6 +1,9 @@
 """Canonical records, legacy import, and deterministic queries."""
 from __future__ import annotations
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, asdict
+from functools import cached_property
+from operator import attrgetter
 from pathlib import Path
 import json
 import math
@@ -48,6 +51,12 @@ class Segment:
     overlap: bool = False
     uncertain: bool = False
 
+def _segment_dict(segment: Segment) -> dict:
+    # 구간 필드는 모두 스칼라이므로 재귀 복사 없이 새 사전만 만든다.
+    return {"id": segment.id, "start": segment.start, "end": segment.end,
+            "speaker": segment.speaker, "text": segment.text,
+            "overlap": segment.overlap, "uncertain": segment.uncertain}
+
 @dataclass(frozen=True)
 class QueryResult:
     segments: tuple[Segment, ...]
@@ -56,8 +65,19 @@ class QueryResult:
     offset: int
     limit: int | None
     next_offset: int | None
+
     def to_dict(self) -> dict:
-        return {"segments": [{**asdict(s), "matched": s.id in self.matched_ids, "context": s.id not in self.matched_ids} for s in self.segments], "matched_ids": list(self.matched_ids), "total": self.total, "offset": self.offset, "limit": self.limit, "next_offset": self.next_offset, "truncated": self.next_offset is not None}
+        matched = set(self.matched_ids)
+        rows = []
+        for segment in self.segments:
+            row = _segment_dict(segment)
+            row["matched"] = segment.id in matched
+            row["context"] = not row["matched"]
+            rows.append(row)
+        return {"segments": rows, "matched_ids": list(self.matched_ids), "total": self.total,
+                "offset": self.offset, "limit": self.limit, "next_offset": self.next_offset,
+                "truncated": self.next_offset is not None}
+
     def to_json(self, **kwargs) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, **kwargs)
 
@@ -156,13 +176,59 @@ class Transcript:
             raise SpeechlogError(str(error)) from error
 
     def to_dict(self) -> dict:
-        return {"schema_version": self.schema_version, "source_id": self.source_id, "duration": self.duration, "speakers": [asdict(s) for s in self.speakers], "segments": [asdict(s) for s in self.segments], "metadata": self.metadata, "declared_speaker_ids": list(self.declared_speaker_ids if self.declared_speaker_ids is not None else (s.id for s in self.speakers))}
+        declared = self.declared_speaker_ids
+        return {"schema_version": self.schema_version, "source_id": self.source_id,
+                "duration": self.duration, "speakers": [asdict(s) for s in self.speakers],
+                "segments": [_segment_dict(s) for s in self.segments], "metadata": self.metadata,
+                "declared_speaker_ids": list(declared if declared is not None else (s.id for s in self.speakers))}
 
     def to_json(self, **kwargs) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, **kwargs)
 
     def save(self, path: str | Path):
         Path(path).write_text(self.to_json(indent=2) + "\n", encoding="utf-8")
+
+    @cached_property
+    def _ordered_times(self) -> bool:
+        # 구간 안에 다른 구간이 들어가면 시작 순서만으로 종료 위치를 찾을 수 없다.
+        start = end = -math.inf
+        for s in self.segments:
+            if s.start < start or s.end < end:
+                return False
+            start, end = s.start, s.end
+        return True
+
+    def _time_range(self, start, end, mode) -> range | None:
+        if start is None and end is None:
+            return range(len(self.segments))
+        if not self._ordered_times:
+            return None
+        left, right = 0, len(self.segments)
+        if mode == "overlap":
+            if start is not None:
+                left = bisect_right(self.segments, start, key=attrgetter("end"))
+            if end is not None:
+                right = bisect_left(self.segments, end, key=attrgetter("start"))
+        else:
+            if start is not None:
+                left = bisect_left(self.segments, start, key=attrgetter("start"))
+            if end is not None:
+                right = bisect_right(self.segments, end, key=attrgetter("end"))
+        return range(left, right)
+
+    def _include_context(self, page, turns):
+        if not turns:
+            if isinstance(page, range):
+                return self.segments[page.start:page.stop]
+            return tuple(self.segments[i] for i in page)
+        rows = []
+        stop = 0
+        for i in page:
+            # 페이지는 파일 순서이므로 앞 문맥에서 이미 포함한 구간을 건너뛴다.
+            left = max(stop, i - turns)
+            stop = min(len(self.segments), i + turns + 1)
+            rows.extend(self.segments[left:stop])
+        return tuple(rows)
 
     def query(self, *, speaker=None, start=None, end=None, text=None, search=None, regex=False, mode="overlap", context_turns=0, limit=None, offset=0) -> QueryResult:
         if speaker is not None and (isinstance(speaker, bool) or not isinstance(speaker, (str, int))):
@@ -181,23 +247,38 @@ class Transcript:
             pattern = re.compile(needle) if regex and needle is not None else None
         except re.error as error:
             raise SpeechlogError(str(error), "invalid_regex") from error
-        indices = []
-        for i, s in enumerate(self.segments):
-            if speaker is not None and str(s.speaker) != str(speaker): continue
-            if mode == "overlap":
-                if start is not None and s.end <= start: continue
-                if end is not None and s.start >= end: continue
-            else:
-                if start is not None and s.start < start: continue
-                if end is not None and s.end > end: continue
-            if needle is not None and not (pattern.search(s.text) if pattern else needle.casefold() in s.text.casefold()): continue
-            indices.append(i)
-        page = indices[offset:] if limit is None else indices[offset:offset+limit]
-        included = set()
-        for i in page:
-            included.update(range(max(0, i-context_turns), min(len(self.segments), i+context_turns+1)))
-        next_offset = offset + len(page) if offset + len(page) < len(indices) else None
-        return QueryResult(tuple(self.segments[i] for i in sorted(included)), tuple(self.segments[i].id for i in page), len(indices), offset, limit, next_offset)
+        window = self._time_range(start, end, mode)
+        page_end = None if limit is None else offset + limit
+        if window is not None and speaker is None and needle is None:
+            total = len(window)
+            page = window[offset:page_end]
+        else:
+            speaker_key = str(speaker) if speaker is not None else None
+            folded = needle.casefold() if needle is not None and pattern is None else None
+            page = []
+            total = 0
+            candidates = window if window is not None else range(len(self.segments))
+            for i in candidates:
+                s = self.segments[i]
+                if speaker_key is not None and str(s.speaker) != speaker_key:
+                    continue
+                if window is None:
+                    if mode == "overlap":
+                        if (start is not None and s.end <= start) or (end is not None and s.start >= end):
+                            continue
+                    elif (start is not None and s.start < start) or (end is not None and s.end > end):
+                        continue
+                if pattern is not None and not pattern.search(s.text):
+                    continue
+                if folded is not None and folded not in s.text.casefold():
+                    continue
+                if total >= offset and (page_end is None or total < page_end):
+                    page.append(i)
+                total += 1
+        rows = self._include_context(page, context_turns)
+        matched = tuple(self.segments[i].id for i in page) if context_turns else tuple(s.id for s in rows)
+        next_offset = offset + len(page) if offset + len(page) < total else None
+        return QueryResult(rows, matched, total, offset, limit, next_offset)
 
     def stats(self, **filters):
         from .stats import stats
